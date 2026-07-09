@@ -34,7 +34,7 @@ def rasterization(
     means: Tensor,  # [..., N, 3]
     quats: Tensor,  # [..., N, 4]
     scales: Tensor,  # [..., N, 3]
-    opacities: Tensor,  # [..., N]
+    opacities: Tensor,  # [..., (C,) N]
     colors: Tensor,  # [..., (C,) N, D] or [..., (C,) N, K, 3]
     viewmats: Tensor,  # [..., C, 4, 4]
     Ks: Tensor,  # [..., C, 3, 3]
@@ -162,7 +162,8 @@ def rasterization(
         means: The 3D centers of the Gaussians. [..., N, 3]
         quats: The quaternions of the Gaussians (wxyz convension). It's not required to be normalized. [..., N, 4]
         scales: The scales of the Gaussians. [..., N, 3]
-        opacities: The opacities of the Gaussians. [..., N]
+        opacities: The opacities of the Gaussians. [..., N], or [..., C, N] for per-view
+            opacities that the caller evaluates, e.g. from view-dependent SH coefficients.
         colors: The colors of the Gaussians. [..., (C,) N, D] or [..., (C,) N, K, 3] for SH coefficients.
         viewmats: The world-to-cam transformation of the cameras. [..., C, 4, 4]
         Ks: The camera intrinsics. [..., C, 3, 3]
@@ -282,7 +283,11 @@ def rasterization(
         # convert covars from 3x3 matrix to upper-triangular 6D vector
         tri_indices = ([0, 0, 0, 1, 1, 2], [0, 1, 2, 1, 2, 2])
         covars = covars[..., tri_indices[0], tri_indices[1]]
-    assert opacities.shape == batch_dims + (N,), opacities.shape
+    # treat opacities as per-Gaussian [..., N] or per-view [..., C, N] post-activation values
+    per_view_opacities = opacities.dim() == num_batch_dims + 2
+    assert opacities.shape == batch_dims + (
+        (C, N) if per_view_opacities else (N,)
+    ), opacities.shape
     assert viewmats.shape == batch_dims + (C, 4, 4), viewmats.shape
     assert Ks.shape == batch_dims + (C, 3, 3), Ks.shape
     assert render_mode in ["RGB", "D", "ED", "RGB+D", "RGB+ED"], render_mode
@@ -365,6 +370,9 @@ def rasterization(
     # from all ranks for projection.
     if distributed:
         assert batch_dims == (), "Distributed mode does not support batch dimensions"
+        assert (
+            not per_view_opacities
+        ), "Distributed mode does not support per-view opacities"
         world_rank = torch.distributed.get_rank()
         world_size = torch.distributed.get_world_size()
 
@@ -380,12 +388,15 @@ def rasterization(
         # Silently change C from local #Cameras to global #Cameras.
         C = len(viewmats)
 
+    # Reduce over views so that the radii bound stays conservative for per-view opacities.
+    opacities_bound = opacities.amax(dim=-2) if per_view_opacities else opacities
+
     if with_ut:
         proj_results = fully_fused_projection_with_ut(
             means,
             quats,
             scales,
-            opacities,  # use opacities to compute a tigher bound for radii.
+            opacities_bound,  # use opacities to compute a tigher bound for radii.
             viewmats,
             Ks,
             width,
@@ -423,7 +434,7 @@ def rasterization(
             sparse_grad=sparse_grad,
             calc_compensations=(rasterize_mode == "antialiased"),
             camera_model=camera_model,
-            opacities=opacities,  # use opacities to compute a tigher bound for radii.
+            opacities=opacities_bound,  # use opacities to compute a tigher bound for radii.
         )
 
     if packed:
@@ -438,14 +449,19 @@ def rasterization(
             conics,
             compensations,
         ) = proj_results
-        opacities = opacities.view(B, N)[batch_ids, gaussian_ids]  # [nnz]
+        if per_view_opacities:
+            # Turn [..., C, N] into [nnz]
+            opacities = opacities.view(B, C, N)[batch_ids, camera_ids, gaussian_ids]
+        else:
+            # Turn [..., N] into [nnz]
+            opacities = opacities.view(B, N)[batch_ids, gaussian_ids]
         image_ids = batch_ids * C + camera_ids
     else:
         # The results are with shape [..., C, N, ...]. Only the elements with radii > 0 are valid.
         radii, means2d, depths, conics, compensations = proj_results
-        opacities = torch.broadcast_to(
-            opacities[..., None, :], batch_dims + (C, N)
-        )  # [..., C, N]
+        if not per_view_opacities:
+            # Turn [..., N] into [..., C, N]
+            opacities = torch.broadcast_to(opacities[..., None, :], batch_dims + (C, N))
         batch_ids, camera_ids, gaussian_ids = None, None, None
         image_ids = None
 
